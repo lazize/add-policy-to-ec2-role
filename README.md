@@ -9,11 +9,12 @@ In order to allow SSM Agent and CloudWatch Agent to communicate with their respe
 
 ## Overview
 
-The CloudFormation template `cloudformation/template.yml` creates a stack with the following resources:
+The CloudFormation template `cloudformation/template.yaml` creates a stack with the following resources:
 
-1. AWS Lambda function. The function's code is in `lambda/add_policy_to_ec2_instance.py` and is written in Python compatible with version 3.11.
+1. AWS Lambda function. The function's code is in `lambda/add_policy_to_ec2_instance.py` and is written in Python compatible with version 3.15.
 1. Lambda function's execution role.
-1. Event Bridge role to execute Lambda at a regular time.
+1. CloudWatch Logs log group for the function, with a retention of 30 days.
+1. EventBridge rule to execute Lambda at a regular time.
 
 ```
                           +-----------------+
@@ -42,14 +43,20 @@ The CloudFormation template `cloudformation/template.yml` creates a stack with t
 
 By default, Lambda will add the following policies to any role that is associated with an EC2 instance. If policy is already attached to the role, it will do nothing.
 
-If you need to add more policies, change the list associated with variable `POLICIES_TO_ADD`.
+If you need to add more policies, change the list associated with variable `POLICIES_TO_ADD`. The function replaces `{partition}` with the partition of the Region where it runs (`aws`, `aws-cn`, `aws-us-gov`).
 
 ```python
 POLICIES_TO_ADD = [
-    'arn:aws:iam::aws:policy/CloudWatchAgentServerPolicy',
-    'arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore'
+    'arn:{partition}:iam::aws:policy/CloudWatchAgentServerPolicy',
+    'arn:{partition}:iam::aws:policy/AmazonSSMManagedInstanceCore'
     ]
 ```
+
+> **IMPORTANT**  
+> The function's IAM role can only attach the policies listed in the `iam:PolicyARN` condition of its `IAM` policy.  
+> When you change `POLICIES_TO_ADD`, change that condition in `cloudformation/template.yaml` or `terraform/main.tf` too.
+
+If the function cannot attach a policy to one role, or associate the instance profile with one instance, it logs the error, handles the other roles and instances, and then ends the invocation with an error that lists what failed.
 
 > **NOTE**  
 > It doesn't work with in-line policies!  
@@ -58,7 +65,7 @@ POLICIES_TO_ADD = [
 > https://aws.amazon.com/about-aws/whats-new/2023/10/enable-aws-systems-manager-ec2-instances-organization/
 
 
-You can also set Lambda environment variable called `INSTANCE_PROFILE_NAME` with the name of the IAM instance profile to associate with EC2 instance. It will only associate this instance profile if the instance doesn't have any profile associated yet.
+You can also set Lambda environment variable called `INSTANCE_PROFILE_NAME` with the name of the IAM instance profile to associate with EC2 instance. It will only associate this instance profile if the instance doesn't have any profile associated yet, and only when the instance is `running` or `stopped`. Instances in other states are handled by the next run.
 
 Also, if this environment variable is empty or not found, it will do nothing!
 
@@ -107,7 +114,7 @@ export CFN_STACK_NAME="add-policy-to-ec2-instance"
 Ensure the CloudFormation template is valid before use it.
 
 ```bash
-aws cloudformation validate-template --template-body file://cloudformation/template.yml
+aws cloudformation validate-template --template-body file://cloudformation/template.yaml
 ```
 
 ### 2. Create CloudFormation stack
@@ -118,7 +125,7 @@ You will update it later.
 ```bash
 aws cloudformation create-stack --stack-name "${CFN_STACK_NAME}" \
   --capabilities CAPABILITY_IAM \
-  --template-body file://cloudformation/template.yml && {
+  --template-body file://cloudformation/template.yaml && {
     ### Wait for stack to be created
     aws cloudformation wait stack-create-complete --stack-name "${CFN_STACK_NAME}"
 }
@@ -150,7 +157,7 @@ Terraform template uses the following providers:
 * aws
 * archive
 
-> **IMPORTANT:** Please, use Terraform version 1.5.2 or higher
+> **IMPORTANT:** Please, use Terraform version 1.5.7 or higher
 
 ### 1. Initialize Terraform state
 ```bash
@@ -187,7 +194,7 @@ aws lambda invoke --function-name "${FUNCTION_NAME}" lambda_return.json
 
 **Terraform**
 ```bash
-FUNCTION_NAME=$(terraform output | grep 'lambda_name' | cut -d ' ' -f 3 | tr -d '"')
+FUNCTION_NAME=$(terraform output -raw lambda_name)
 aws lambda invoke --function-name "${FUNCTION_NAME}" lambda_return.json
 ```
 
@@ -227,6 +234,7 @@ unset CFN_STACK_NAME
 ```bash
 rm lambda_return.json
 terraform destroy
+rm lambda.zip
 ```
 
 
@@ -249,8 +257,14 @@ After the stack is created, you can customize the Lambda function's execution lo
 
 ## Security
 
-See [CONTRIBUTING](CONTRIBUTING.md#security-issue-notifications) for more information.
+See [SECURITY.md](SECURITY.md) for how to report a vulnerability.
 
 ## License
 
 This library is licensed under the MIT-0 License. See the LICENSE file.
+
+## Disclaimer
+
+This is a personal project. The views and code in this repository are my own. They do not reflect the views of any current or former employer.
+
+This project is not an official product of, nor endorsed by, any employer. It is provided "as is", without warranty of any kind.

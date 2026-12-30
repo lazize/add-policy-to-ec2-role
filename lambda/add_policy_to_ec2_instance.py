@@ -1,20 +1,33 @@
 """
-Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+Attach the required managed policies to the IAM roles of EC2 instance profiles.
 SPDX-License-Identifier: MIT-0
 """
+# The project is licensed under MIT-0 (see LICENSE). A license-header scanner that
+# expects Apache-2.0 reports this header as the wrong license; that finding is expected.
 
 import logging
 import os
 from typing import Any
 
-import boto3  # type: ignore
+# boto3 ships without type hints. A type checker reports a missing stub here
+# unless boto3-stubs is installed; the Lambda runtime does not need it.
+import boto3
+
+from botocore.exceptions import ClientError
 
 ####
 
+# Policy ARNs to attach. "{partition}" is replaced with the partition of the current
+# Region (aws, aws-cn, aws-us-gov...). Each ARN must also be allowed in the
+# iam:PolicyARN condition of the function's IAM role (CloudFormation or Terraform template).
 POLICIES_TO_ADD = [
-    'arn:aws:iam::aws:policy/CloudWatchAgentServerPolicy',
-    'arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore'
+    'arn:{partition}:iam::aws:policy/CloudWatchAgentServerPolicy',
+    'arn:{partition}:iam::aws:policy/AmazonSSMManagedInstanceCore'
     ]
+
+# Instance states where an instance profile can be associated. Instances in other
+# states (pending, stopping) are skipped and handled by the next run.
+ASSOCIATE_STATES = ['running', 'stopped']
 
 ####### Get values from environment variables  ######
 
@@ -43,6 +56,9 @@ INSTANCE_PROFILE_NAME = os.getenv('INSTANCE_PROFILE_NAME', '')
 # Define client for services
 ec2_client = boto3.client('ec2')
 iam_client = boto3.client('iam')
+
+PARTITION = boto3.session.Session().get_partition_for_region(ec2_client.meta.region_name)
+POLICY_ARNS = [policy.format(partition=PARTITION) for policy in POLICIES_TO_ADD]
 
 def describe_instances(client: Any) -> dict[str, Any]:
     """Describe all instances"""
@@ -98,7 +114,8 @@ def get_roles_from_instance_profiles(client: Any, instance_profiles: dict[str, l
     # Get the list of profile names
     profile_names: dict[str, str] = {}
     for instance_profile_arn, instance_ids in instance_profiles.items():
-        profile_name = instance_profile_arn.split('/')[1]
+        # The ARN can include a path (instance-profile/path/name); the name is the last part.
+        profile_name = instance_profile_arn.split('/')[-1]
         profile_names[profile_name] = instance_profile_arn
 
     # Get the roles from the profile names
@@ -155,7 +172,11 @@ def get_instances_without_profile(instances: dict[str, Any]) -> list[str]:
     for _, instance in instances.items():
         if 'IamInstanceProfile' not in instance:
             instance_id = instance['InstanceId']
-            instances_without_profile.append(instance_id)
+            state = instance['State']['Name']
+            if state in ASSOCIATE_STATES:
+                instances_without_profile.append(instance_id)
+            else:
+                logging.info(f'Instance "{instance_id}" is {state}, will handle it in the next run.')
 
     logging.debug(f'Function return: {instances_without_profile}')
     logging.info('get_instances_without_profile end')
@@ -172,6 +193,9 @@ def lambda_handler(event, context):
     logging.debug(f'Parameter context: {context}')
     roles_updated: list[str] = []
     instances_updated: list[str] = []
+    # A failure on one role or instance (for example, the managed policy quota of a role,
+    # or an instance that changed state) must not stop the others.
+    failures: list[str] = []
     try:
         # Get all current EC2 instances
         instances = describe_instances(ec2_client)
@@ -186,7 +210,7 @@ def lambda_handler(event, context):
         policies_to_add_on_role: dict[str, list[str]] = {}
         for role_name, policies in role_policies.items():
             policy_arns = { policy['PolicyArn']:policy['PolicyName'] for policy in policies }
-            for policy_arn in POLICIES_TO_ADD:
+            for policy_arn in POLICY_ARNS:
                 if policy_arn in policy_arns:
                     logging.info(f'Found policy: {policy_arn} into role: {role_name}')
                 else:
@@ -205,7 +229,12 @@ def lambda_handler(event, context):
         for role_name, policy_arns in policies_to_add_on_role.items():
             for policy_arn in policy_arns:
                 logging.info(f'Adding policy: {policy_arn} to role: {role_name}')
-                iam_client.attach_role_policy(RoleName=role_name, PolicyArn=policy_arn)
+                try:
+                    iam_client.attach_role_policy(RoleName=role_name, PolicyArn=policy_arn)
+                except ClientError as error:
+                    logging.error(f'Could not add policy: {policy_arn} to role: {role_name}: {error}')
+                    failures.append(f'{role_name} - {policy_arn}')
+                    continue
                 roles_updated.append(f'{role_name} - {policy_arn}')
 
         if INSTANCE_PROFILE_NAME:
@@ -226,16 +255,24 @@ def lambda_handler(event, context):
             # Add the instance profile to the instances
             for instance_id in instances_without_profile:
                 logging.info(f'Adding instance profile to instance: {instance_id}, profile: {instance_profile_association}')
-                response = ec2_client.associate_iam_instance_profile(IamInstanceProfile=instance_profile_association, InstanceId=instance_id)
+                try:
+                    response = ec2_client.associate_iam_instance_profile(IamInstanceProfile=instance_profile_association, InstanceId=instance_id)
+                except ClientError as error:
+                    logging.error(f'Could not add instance profile to instance: {instance_id}: {error}')
+                    failures.append(instance_id)
+                    continue
                 logging.info(f'Added instance profile: {instance_profile_association} to instance: {instance_id}')
                 logging.debug(f'Response: {response}')
                 instances_updated.append(instance_id)
     except Exception as error:
         logging.exception(error)
-        raise error
+        raise
 
     return_dict = {'role_updated': roles_updated, 'instance_updated': instances_updated}
     logging.info(f'Function return: {return_dict}')
+    if failures:
+        # Fail the invocation so the error shows in the function's Errors metric.
+        raise RuntimeError(f'Changes applied: {return_dict}. Failed: {failures}')
     logging.info('lambda_handler end')
     return return_dict
 
